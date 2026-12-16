@@ -125,6 +125,21 @@ const AUTH_PASS = process.env.AUTH_PASS || "password123";
 const GRAFANA_USER = process.env.GRAFANA_USER || "gss.colombo@gssintl.biz";
 const GRAFANA_PASS = process.env.GRAFANA_PASS || "Trax15gssc15*";
 
+// Optional: browser eken ganna grafana_session cookie eka manual set karanna one nam (login block unoth)
+const GRAFANA_SESSION_ENV = (process.env.GRAFANA_SESSION || "").trim();
+
+// Login fail unama meka denawa wela wenama aluth login try karanne na (parallel login storm nathi wenna)
+const GRAFANA_LOGIN_COOLDOWN_MS = Number(process.env.GRAFANA_LOGIN_COOLDOWN_SEC ?? 60) * 1000;
+
+const GRAFANA_BROWSER_HEADERS = {
+  "Accept": "application/json, text/plain, */*",
+  "Accept-Language": "en-US,en;q=0.9",
+  "User-Agent":
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+  "Origin": "https://monitor-public.trax-cloud.com",
+  "Referer": "https://monitor-public.trax-cloud.com/login"
+};
+
 /*
 |--------------------------------------------------------------------------
 | CORS HEADERS
@@ -299,69 +314,115 @@ function resolveOutflowRange(query) {
 |--------------------------------------------------------------------------
 | GRAFANA SESSION MANAGER (auto login + auto refresh on 401/403)
 |--------------------------------------------------------------------------
+| FIXES:
+|  - login response status/body log karanawa (403 reason balanna puluwan)
+|  - browser-like headers (WAF/Cloudflare walata)
+|  - parallel login storm nathi: ekama loginPromise share wenawa
+|  - login fail unama cooldown ekak (default 60s)
+|  - session expire wenakota session eka witharak null karanawa, loginPromise reset karanne na
+|--------------------------------------------------------------------------
 */
-let grafanaSession = null;
+let grafanaSession = GRAFANA_SESSION_ENV || null;
 let loginPromise = null;
+let lastLoginFailAt = 0;
+let lastLoginFailMsg = "";
+
+function makeLoginError(message) {
+  const e = new Error(message);
+  e.grafanaLogin = true;
+  return e;
+}
+
+function bodySnippet(data) {
+  try {
+    const s = typeof data === "string" ? data : JSON.stringify(data);
+    return String(s || "").replace(/\s+/g, " ").slice(0, 300);
+  } catch {
+    return "";
+  }
+}
 
 async function loginToGrafana() {
   console.log("🔐 Logging into Grafana to get fresh session...");
 
+  let response;
   try {
-    const response = await axios.post(
+    response = await axios.post(
       "https://monitor-public.trax-cloud.com/login",
       { user: GRAFANA_USER, password: GRAFANA_PASS },
       {
-        headers: { "Content-Type": "application/json" },
+        headers: { ...GRAFANA_BROWSER_HEADERS, "Content-Type": "application/json" },
         maxRedirects: 0,
-        validateStatus: (status) => status < 400 || status === 401 || status === 403,
+        validateStatus: () => true, // okkoma status accept karala yatin check karanawa
         timeout: 30000
       }
     );
-
-    console.log(`  Login response status: ${response.status}`);
-
-    const setCookieHeader = response.headers['set-cookie'];
-    if (setCookieHeader) {
-      const cookieArray = Array.isArray(setCookieHeader) ? setCookieHeader : [setCookieHeader];
-      for (const cookie of cookieArray) {
-        const match = cookie.match(/grafana_session=([^;]+)/);
-        if (match) {
-          grafanaSession = match[1];
-          console.log("✅ New Grafana session obtained successfully!");
-          return grafanaSession;
-        }
-      }
-    }
-
-    throw new Error("Login successful but grafana_session cookie not found in response.");
   } catch (error) {
-    console.error("❌ Grafana login failed:", error.message);
-    if (error.response) {
-      console.error("  Response status:", error.response.status);
-      console.error("  Response data:", error.response.data);
-    }
-    throw new Error(`Grafana login failed: ${error.message}`);
+    console.error("❌ Grafana login request failed:", error.message);
+    throw makeLoginError(`Grafana login request failed: ${error.message}`);
   }
+
+  console.log(`  Login response status: ${response.status}`);
+
+  if (response.status < 200 || response.status >= 300) {
+    const snippet = bodySnippet(response.data);
+    console.error(`❌ Grafana login HTTP ${response.status}. Body: ${snippet}`);
+    throw makeLoginError(`Grafana login HTTP ${response.status}: ${snippet}`);
+  }
+
+  const setCookieHeader = response.headers["set-cookie"];
+  const cookieArray = Array.isArray(setCookieHeader)
+    ? setCookieHeader
+    : setCookieHeader ? [setCookieHeader] : [];
+
+  for (const cookie of cookieArray) {
+    const match = cookie.match(/grafana_session=([^;]+)/);
+    if (match) {
+      grafanaSession = match[1];
+      lastLoginFailAt = 0;
+      lastLoginFailMsg = "";
+      console.log("✅ New Grafana session obtained successfully!");
+      return grafanaSession;
+    }
+  }
+
+  const snippet = bodySnippet(response.data);
+  console.error(`❌ Login HTTP ${response.status} but no grafana_session cookie. Body: ${snippet}`);
+  throw makeLoginError(`Login HTTP ${response.status} but grafana_session cookie not found. Body: ${snippet}`);
 }
 
 async function getGrafanaHeaders() {
   if (!grafanaSession) {
     if (!loginPromise) {
-      loginPromise = loginToGrafana().finally(() => {
-        loginPromise = null;
-      });
+      const sinceFail = Date.now() - lastLoginFailAt;
+      if (lastLoginFailAt && sinceFail < GRAFANA_LOGIN_COOLDOWN_MS) {
+        const wait = Math.ceil((GRAFANA_LOGIN_COOLDOWN_MS - sinceFail) / 1000);
+        throw makeLoginError(`Grafana login on cooldown (${wait}s left). Last error: ${lastLoginFailMsg}`);
+      }
+      loginPromise = loginToGrafana()
+        .catch((err) => {
+          lastLoginFailAt = Date.now();
+          lastLoginFailMsg = err.message;
+          throw err;
+        })
+        .finally(() => {
+          loginPromise = null;
+        });
     }
     await loginPromise;
   }
   return {
+    ...GRAFANA_BROWSER_HEADERS,
     "Content-Type": "application/json",
     "Cookie": `grafana_session=${grafanaSession}`
   };
 }
 
 async function grafanaRequest(method, reqUrl, data = null, retryCount = 0) {
+  let usedSession = null;
   try {
     const headers = await getGrafanaHeaders();
+    usedSession = grafanaSession;
     const config = { headers, timeout: 30000 };
     let response;
     if (method === 'GET') {
@@ -371,10 +432,11 @@ async function grafanaRequest(method, reqUrl, data = null, retryCount = 0) {
     }
     return response;
   } catch (error) {
+    if (error.grafanaLogin) throw error;
     if (error.response && (error.response.status === 401 || error.response.status === 403) && retryCount < 2) {
       console.warn("⚠️ Session expired or invalid. Refreshing Grafana session...");
-      grafanaSession = null;
-      loginPromise = null;
+      // Aluth session ekak aran nathnam witharak null karanawa (loginPromise touch karanne na)
+      if (grafanaSession === usedSession) grafanaSession = null;
       return grafanaRequest(method, reqUrl, data, retryCount + 1);
     }
     throw error;
@@ -1527,6 +1589,7 @@ async function grafanaRender(body, retryCount = 0) {
     }
     return res.data;
   } catch (error) {
+    if (error.grafanaLogin) throw error;
     const status = error.response && error.response.status;
     const expired = status === 401 || status === 403 || error.badSession;
     if (expired && retryCount < 2) {
@@ -1718,8 +1781,10 @@ async function runQueueCycle() {
     const updates = {};
     let errors = 0;
     let lastErr = null;
+    let loginBlocked = false; // Grafana login fail unama project 100k walata error spam nathi wenna
 
     await runPool(projects, QUEUE_CONCURRENCY, async (project) => {
+      if (loginBlocked) return;
       try {
         const newData = await fetchQueueProject(project);
         const oldProject = queueMirror[project];
@@ -1740,9 +1805,27 @@ async function runQueueCycle() {
       } catch (err) {
         errors++;
         lastErr = err.message;
-        console.error(`  ❌ [QUEUE] Error in ${project}:`, err.message);
+        if (err.grafanaLogin) {
+          if (!loginBlocked) {
+            loginBlocked = true;
+            console.error(`  ❌ [QUEUE] Grafana login problem - aborting this cycle: ${err.message}`);
+          }
+        } else {
+          console.error(`  ❌ [QUEUE] Error in ${project}:`, err.message);
+        }
       }
     });
+
+    // Login fail unoth Firebase eken project delete karanna epa
+    if (loginBlocked) {
+      queueState.lastProjectCount = projects.length;
+      queueState.lastPushedCount = 0;
+      queueState.lastErrorCount = errors;
+      queueState.lastError = lastErr;
+      queueState.lastRunAt = new Date().toISOString();
+      queueState.lastDurationMs = Date.now() - started;
+      return { projects: projects.length, pushed: 0, errors, loginBlocked: true };
+    }
 
     const projectSet = new Set(projects);
     for (const key of Object.keys(queueMirror)) {
@@ -2183,6 +2266,11 @@ const server = http.createServer(async (req, res) => {
         success: true,
         mode: "queue-monitor",
         ...queueState,
+        grafana: {
+          has_session: !!grafanaSession,
+          last_login_fail_at: lastLoginFailAt ? new Date(lastLoginFailAt).toISOString() : null,
+          last_login_fail_message: lastLoginFailMsg || null
+        },
         config: {
           interval_sec: QUEUE_INTERVAL_SEC,
           concurrency: QUEUE_CONCURRENCY,
