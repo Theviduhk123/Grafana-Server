@@ -102,8 +102,8 @@ const ROSTER_CACHE_MS = Number(process.env.ROSTER_CACHE_SEC ?? 300) * 1000;
 */
 const AUTH_USER = process.env.AUTH_USER || "admin";
 const AUTH_PASS = process.env.AUTH_PASS || "password123";
-const GRAFANA_USER = process.env.GRAFANA_USER || "";
-const GRAFANA_PASS = process.env.GRAFANA_PASS || "";
+const GRAFANA_USER = process.env.GRAFANA_USER || "gss.colombo@gssintl.biz";
+const GRAFANA_PASS = process.env.GRAFANA_PASS || "Trax15gssc15*";
 
 if (!process.env.AUTH_PASS) {
   console.warn("⚠️  AUTH_PASS env var not set - using the insecure default password!");
