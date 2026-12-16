@@ -300,81 +300,91 @@ function resolveOutflowRange(query) {
 | GRAFANA SESSION MANAGER (auto login + auto refresh on 401/403)
 |--------------------------------------------------------------------------
 */
-let grafanaSession = null;
+const GRAFANA_BASE = "https://monitor-public.trax-cloud.com";
+let grafanaSession = process.env.GRAFANA_SESSION || null;
 let loginPromise = null;
+let rotatePromise = null;
+let blockedUntil = 0;
+let loginFailures = 0;
+let lastLoginError = "";
+
+function readSessionCookie(headers) {
+  const match = [].concat(headers["set-cookie"] || []).join("; ").match(/grafana_session=([^;]+)/);
+  return match ? match[1] : null;
+}
 
 async function loginToGrafana() {
-  console.log("🔐 Logging into Grafana to get fresh session...");
-
-  try {
-    const response = await axios.post(
-      "https://monitor-public.trax-cloud.com/login",
-      { user: GRAFANA_USER, password: GRAFANA_PASS },
-      {
-        headers: { "Content-Type": "application/json" },
-        maxRedirects: 0,
-        validateStatus: (status) => status < 400 || status === 401 || status === 403,
-        timeout: 30000
-      }
-    );
-
-    console.log(`  Login response status: ${response.status}`);
-
-    const setCookieHeader = response.headers['set-cookie'];
-    if (setCookieHeader) {
-      const cookieArray = Array.isArray(setCookieHeader) ? setCookieHeader : [setCookieHeader];
-      for (const cookie of cookieArray) {
-        const match = cookie.match(/grafana_session=([^;]+)/);
-        if (match) {
-          grafanaSession = match[1];
-          console.log("✅ New Grafana session obtained successfully!");
-          return grafanaSession;
-        }
-      }
-    }
-
-    throw new Error("Login successful but grafana_session cookie not found in response.");
-  } catch (error) {
-    console.error("❌ Grafana login failed:", error.message);
-    if (error.response) {
-      console.error("  Response status:", error.response.status);
-      console.error("  Response data:", error.response.data);
-    }
-    throw new Error(`Grafana login failed: ${error.message}`);
+  console.log("🔐 Logging into Grafana...");
+  const res = await axios.post(
+    `${GRAFANA_BASE}/login`,
+    { user: GRAFANA_USER, password: GRAFANA_PASS },
+    { maxRedirects: 0, validateStatus: () => true, timeout: 30000 }
+  );
+  const cookie = readSessionCookie(res.headers);
+  if (res.status !== 200 || !cookie) {
+    throw new Error(`HTTP ${res.status}: ${JSON.stringify(res.data).slice(0, 300)}`);
   }
+  grafanaSession = cookie;
+  console.log("✅ Grafana session obtained");
 }
 
 async function getGrafanaHeaders() {
   if (!grafanaSession) {
+    if (Date.now() < blockedUntil) {
+      throw new Error(`Grafana login paused until ${new Date(blockedUntil).toISOString()} (${lastLoginError})`);
+    }
     if (!loginPromise) {
-      loginPromise = loginToGrafana().finally(() => {
-        loginPromise = null;
-      });
+      loginPromise = loginToGrafana()
+        .then(() => { loginFailures = 0; })
+        .catch((err) => {
+          loginFailures++;
+          const wait = Math.min(60000 * 2 ** (loginFailures - 1), 30 * 60000);
+          blockedUntil = Date.now() + wait;
+          lastLoginError = err.message;
+          console.error(`❌ Grafana login failed: ${err.message}. Retry in ${wait / 1000}s`);
+          throw err;
+        })
+        .finally(() => { loginPromise = null; });
     }
     await loginPromise;
   }
-  return {
-    "Content-Type": "application/json",
-    "Cookie": `grafana_session=${grafanaSession}`
-  };
+  return { "Content-Type": "application/json", "Cookie": `grafana_session=${grafanaSession}` };
 }
 
+function rotateSession() {
+  if (!rotatePromise) {
+    rotatePromise = axios
+      .post(`${GRAFANA_BASE}/api/user/auth-tokens/rotate`, {}, {
+        headers: { Cookie: `grafana_session=${grafanaSession}` },
+        timeout: 30000
+      })
+      .then((res) => {
+        const cookie = readSessionCookie(res.headers);
+        if (cookie) grafanaSession = cookie;
+        return !!cookie;
+      })
+      .catch(() => false)
+      .finally(() => { rotatePromise = null; });
+  }
+  return rotatePromise;
+}
+
+async function refreshSession(usedSession) {
+  if (grafanaSession !== usedSession) return;
+  const rotated = await rotateSession();
+  if (!rotated && grafanaSession === usedSession) grafanaSession = null;
+}
+
+setInterval(() => { if (grafanaSession) rotateSession(); }, 8 * 60000);
+
 async function grafanaRequest(method, reqUrl, data = null, retryCount = 0) {
+  const headers = await getGrafanaHeaders();
+  const usedSession = grafanaSession;
   try {
-    const headers = await getGrafanaHeaders();
-    const config = { headers, timeout: 30000 };
-    let response;
-    if (method === 'GET') {
-      response = await axios.get(reqUrl, config);
-    } else if (method === 'POST') {
-      response = await axios.post(reqUrl, data, config);
-    }
-    return response;
+    return await axios({ method, url: reqUrl, data, headers, timeout: 30000 });
   } catch (error) {
-    if (error.response && (error.response.status === 401 || error.response.status === 403) && retryCount < 2) {
-      console.warn("⚠️ Session expired or invalid. Refreshing Grafana session...");
-      grafanaSession = null;
-      loginPromise = null;
+    if (error.response && error.response.status === 401 && retryCount < 2) {
+      await refreshSession(usedSession);
       return grafanaRequest(method, reqUrl, data, retryCount + 1);
     }
     throw error;
@@ -1528,10 +1538,10 @@ async function grafanaRender(body, retryCount = 0) {
     return res.data;
   } catch (error) {
     const status = error.response && error.response.status;
-    const expired = status === 401 || status === 403 || error.badSession;
+    const expired = status === 401 || error.badSession;
     if (expired && retryCount < 2) {
       console.warn("⚠️ [QUEUE] Session expired or invalid. Refreshing Grafana session...");
-      if (grafanaSession === usedSession) grafanaSession = null;
+      await refreshSession(usedSession);
       return grafanaRender(body, retryCount + 1);
     }
     throw error;
@@ -1713,6 +1723,7 @@ async function runQueueCycle() {
       return { projects: 0, pushed: 0, errors: 0 };
     }
 
+    await getGrafanaHeaders();
     if (queueMirror === null) await loadQueueMirror();
 
     const updates = {};
