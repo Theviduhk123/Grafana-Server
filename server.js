@@ -335,7 +335,7 @@ const BROWSER_HEADERS = {
   "Referer": `${GRAFANA_BASE}/`
 };
 
-let grafanaSession = process.env.GRAFANA_SESSION || null;
+let grafanaSession = process.env.GRAFANA_SESSION || "a15febb27b4d10e652366c927795af13";
 let loginPromise = null;
 let rotatePromise = null;
 let blockedUntil = 0;
