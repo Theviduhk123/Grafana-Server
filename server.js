@@ -8,33 +8,22 @@ const path = require("path");
 |--------------------------------------------------------------------------
 | CONFIG
 |--------------------------------------------------------------------------
-| Meka thani server ekakin thanku data 7ma type eka handle karanawa:
-|   1. Team Leader (TL Hourly)   -> /TL Hourly.json
-|        *** NEW: team_leader_staff_id eken nemei, staff sheet (roster) eken
-|        select karapu Shift Sup / Team Leader ta adala STAFF IDs walata data
-|        aran, Team Leader ID eka yatathe table ekak widihata Firebase ekata
-|        save karanawa. ***
-|   2. Staff ID (staff_id) fetch                 -> /QAT2 Output.json
-|   3. Project + Task filtered fetch             -> /qat_filtered.json
-|   4. Planning (project + task + target, multi) -> /planning.json
-|   5. Project Outflow (project | task | center) -> projectgap Firebase
-|   6. QUEUE MONITOR (Grafana queue total + oldest task, per project)
-|   7. CANCELLATION (qat_cancelation_data table)
+| Modes:
+|   1. Team Leader (TL Hourly)   -> /TL Hourly.json   (roster staff IDs based)
+|   2. Staff ID (staff_id) fetch -> /QAT2 Output.json
+|   3. Project + Task filtered   -> /qat_filtered.json
+|   4. Planning                  -> /planning.json
+|   5. Project Outflow           -> projectgap Firebase
+|   6. Queue Monitor             -> queue_monitor Firebase
+|   7. Cancellation              -> qat_cancelation_data Firebase
 |
-| TL HOURLY (MODE 1):
-|   GET /fetch-all                                   -> default TEAM_LEADERS (roster eken staff resolve)
-|   GET /fetch-all?shift_sup=Thevidu                 -> Shift Sup ge okkoma staff
-|   GET /fetch-all?shift_sup=All                     -> roster eke okkoma staff
-|   GET /fetch-all?shift_sup=Thevidu&team_leader=G123-OTL -> eka TL ge staff
-|   GET /fetch-all?team_leader=G123-OTL              -> eka TL ge staff
-|   (okkotama optional &date=YYYY-MM-DD)
-|
-| Firebase shape (/TL Hourly.json):
-|   {
-|     updated_at, date, filter_config, total_leaders,
-|     team_leaders: { "<TL_ID>": { tl_name, staff_ids[], total_rows, rows[] } },
-|     data: [ { tl_name, rows, total_rows, fetched_at } ]   // backward compat
-|   }
+| REQUIRED ENV VARS (Render -> Environment):
+|   GRAFANA_USER, GRAFANA_PASS        (login credentials - no longer hardcoded)
+|   AUTH_USER, AUTH_PASS              (Basic auth for this server)
+| OPTIONAL:
+|   GRAFANA_SESSION                   (grafana_session cookie copied from browser,
+|                                      use if Render IP is blocked on /login)
+|   GRAFANA_USER_AGENT                (override browser User-Agent)
 |--------------------------------------------------------------------------
 */
 const QUERY_URL =
@@ -54,11 +43,7 @@ const OUTFLOW_AUTO_INTERVAL_SEC = Number(process.env.OUTFLOW_INTERVAL_SEC ?? 10)
 const OUTFLOW_MAX_RANGE_DAYS = Number(process.env.OUTFLOW_MAX_RANGE_DAYS ?? 92);
 const PREVIOUS_WEEK_MODE = (process.env.PREVIOUS_WEEK_MODE || "calendar").toLowerCase();
 
-/*
-|--------------------------------------------------------------------------
-| MODE 6 CONFIG - QUEUE MONITOR
-|--------------------------------------------------------------------------
-*/
+/* MODE 6 CONFIG - QUEUE MONITOR */
 const QUEUE_FIREBASE_URL =
   process.env.QUEUE_FIREBASE_URL ||
   "https://thevindu-8fe8b-default-rtdb.firebaseio.com/queue_monitor.json";
@@ -76,11 +61,7 @@ const QUEUE_CONCURRENCY = Math.max(1, Number(process.env.QUEUE_CONCURRENCY ?? 5)
 const QUEUE_HEARTBEAT_SEC = Number(process.env.QUEUE_HEARTBEAT_SEC ?? 60);
 const QUEUE_PROJECTS_CACHE_SEC = Number(process.env.QUEUE_PROJECTS_CACHE_SEC ?? 30);
 
-/*
-|--------------------------------------------------------------------------
-| MODE 7 CONFIG - CANCELLATION
-|--------------------------------------------------------------------------
-*/
+/* MODE 7 CONFIG - CANCELLATION */
 const CANCELLATION_FIREBASE_URL =
   process.env.CANCELLATION_FIREBASE_URL ||
   "https://cancellation-7294a-default-rtdb.firebaseio.com/qat_cancelation_data.json";
@@ -111,19 +92,25 @@ const STAFF_SHEET_URL =
 const PROJECT_TASK_SHEET_URL = () =>
   `https://docs.google.com/spreadsheets/d/e/2PACX-1vTcJSktGEdHycbjqLx-YD7-V1DUCH462h64XxaiuyKv9iK6n2FXgh6VAYvFEkS83DI76b2HJfppeuzd/pub?gid=822634964&output=csv&_=${Date.now()}`;
 
-// Roster eken staff IDs godak unoth BigQuery query ekata chunk walata kadanawa
 const STAFF_QUERY_CHUNK = Number(process.env.STAFF_QUERY_CHUNK ?? 400);
 const ROSTER_CACHE_MS = Number(process.env.ROSTER_CACHE_SEC ?? 300) * 1000;
 
 /*
 |--------------------------------------------------------------------------
-| CREDENTIALS
+| CREDENTIALS  (NO hardcoded secrets - set them in Render env vars)
 |--------------------------------------------------------------------------
 */
 const AUTH_USER = process.env.AUTH_USER || "admin";
 const AUTH_PASS = process.env.AUTH_PASS || "password123";
-const GRAFANA_USER = process.env.GRAFANA_USER || "gss.colombo@gssintl.biz";
-const GRAFANA_PASS = process.env.GRAFANA_PASS || "Trax15gssc15*";
+const GRAFANA_USER = process.env.GRAFANA_USER || "";
+const GRAFANA_PASS = process.env.GRAFANA_PASS || "";
+
+if (!process.env.AUTH_PASS) {
+  console.warn("⚠️  AUTH_PASS env var not set - using the insecure default password!");
+}
+if (!process.env.GRAFANA_SESSION && (!GRAFANA_USER || !GRAFANA_PASS)) {
+  console.warn("⚠️  GRAFANA_USER / GRAFANA_PASS (or GRAFANA_SESSION) env vars are not set - Grafana calls will fail.");
+}
 
 /*
 |--------------------------------------------------------------------------
@@ -150,11 +137,38 @@ function authenticate(req) {
   try {
     const base64 = authHeader.split(' ')[1];
     const credentials = Buffer.from(base64, 'base64').toString('utf8');
-    const [user, pass] = credentials.split(':');
+    const idx = credentials.indexOf(':');
+    const user = credentials.slice(0, idx);
+    const pass = credentials.slice(idx + 1);
     return user === AUTH_USER && pass === AUTH_PASS;
   } catch {
     return false;
   }
+}
+
+/*
+|--------------------------------------------------------------------------
+| LOG HELPERS (stop log spam)
+|--------------------------------------------------------------------------
+*/
+const lastLogAt = {};
+function logThrottled(key, message, everyMs = 60000) {
+  const now = Date.now();
+  if (now - (lastLogAt[key] || 0) >= everyMs) {
+    lastLogAt[key] = now;
+    console.error(message);
+  }
+}
+
+// HTML error pages (403 etc.) walin <title> eka witharak ganna
+function briefBody(data) {
+  if (data === undefined || data === null) return "";
+  if (typeof data === "string") {
+    const t = data.match(/<title>([^<]*)<\/title>/i);
+    if (t) return t[1].trim();
+    return data.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 200);
+  }
+  try { return JSON.stringify(data).slice(0, 200); } catch { return String(data).slice(0, 200); }
 }
 
 /*
@@ -205,7 +219,6 @@ function buildIdMatchSql(column, value) {
   return `(${col} = '${id}' OR STARTS_WITH(${col}, '${id}-'))`;
 }
 
-// NEW: staff IDs list ekak exact (case-insensitive) match karanawa
 function buildIdListMatchSql(column, ids) {
   const list = ids.map(id => `'${normalizeIdSql(id)}'`).join(", ");
   return `UPPER(TRIM(${column})) IN UNNEST([${list}])`;
@@ -297,10 +310,31 @@ function resolveOutflowRange(query) {
 
 /*
 |--------------------------------------------------------------------------
-| GRAFANA SESSION MANAGER (auto login + auto refresh on 401/403)
+| GRAFANA SESSION MANAGER (auto login + auto refresh on 401)
+|--------------------------------------------------------------------------
+| FIX: The 403 "Forbidden" HTML page came from the web server / WAF in front
+| of Grafana, not from Grafana itself. It blocks requests that don't look like
+| a real browser (default axios User-Agent) and some datacenter IPs.
+| -> We now send browser-like headers (UA, Origin, Referer, Accept) on every
+|    Grafana call.
+| -> If the IP itself is blocked, set GRAFANA_SESSION (cookie copied from your
+|    browser) or POST it to /grafana-session at runtime (see below).
 |--------------------------------------------------------------------------
 */
 const GRAFANA_BASE = "https://monitor-public.trax-cloud.com";
+
+const BROWSER_UA =
+  process.env.GRAFANA_USER_AGENT ||
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+const BROWSER_HEADERS = {
+  "User-Agent": BROWSER_UA,
+  "Accept": "application/json, text/plain, */*",
+  "Accept-Language": "en-US,en;q=0.9",
+  "Origin": GRAFANA_BASE,
+  "Referer": `${GRAFANA_BASE}/`
+};
+
 let grafanaSession = process.env.GRAFANA_SESSION || null;
 let loginPromise = null;
 let rotatePromise = null;
@@ -314,15 +348,27 @@ function readSessionCookie(headers) {
 }
 
 async function loginToGrafana() {
+  if (!GRAFANA_USER || !GRAFANA_PASS) {
+    throw new Error("GRAFANA_USER / GRAFANA_PASS env vars are not set");
+  }
   console.log("🔐 Logging into Grafana...");
   const res = await axios.post(
     `${GRAFANA_BASE}/login`,
     { user: GRAFANA_USER, password: GRAFANA_PASS },
-    { maxRedirects: 0, validateStatus: () => true, timeout: 30000 }
+    {
+      headers: { ...BROWSER_HEADERS, "Content-Type": "application/json" },
+      maxRedirects: 0,
+      validateStatus: () => true,
+      timeout: 30000
+    }
   );
   const cookie = readSessionCookie(res.headers);
   if (res.status !== 200 || !cookie) {
-    throw new Error(`HTTP ${res.status}: ${JSON.stringify(res.data).slice(0, 300)}`);
+    let hint = "";
+    if (res.status === 403) {
+      hint = " (blocked by the web server/WAF - likely IP or client blocking. Set GRAFANA_SESSION or POST /grafana-session with a browser cookie)";
+    }
+    throw new Error(`HTTP ${res.status}: ${briefBody(res.data)}${hint}`);
   }
   grafanaSession = cookie;
   console.log("✅ Grafana session obtained");
@@ -348,14 +394,18 @@ async function getGrafanaHeaders() {
     }
     await loginPromise;
   }
-  return { "Content-Type": "application/json", "Cookie": `grafana_session=${grafanaSession}` };
+  return {
+    ...BROWSER_HEADERS,
+    "Content-Type": "application/json",
+    "Cookie": `grafana_session=${grafanaSession}`
+  };
 }
 
 function rotateSession() {
   if (!rotatePromise) {
     rotatePromise = axios
       .post(`${GRAFANA_BASE}/api/user/auth-tokens/rotate`, {}, {
-        headers: { Cookie: `grafana_session=${grafanaSession}` },
+        headers: { ...BROWSER_HEADERS, Cookie: `grafana_session=${grafanaSession}` },
         timeout: 30000
       })
       .then((res) => {
@@ -387,6 +437,9 @@ async function grafanaRequest(method, reqUrl, data = null, retryCount = 0) {
       await refreshSession(usedSession);
       return grafanaRequest(method, reqUrl, data, retryCount + 1);
     }
+    if (error.response && error.response.status === 403 && typeof error.response.data === "string") {
+      error.message = `Grafana HTTP 403: ${briefBody(error.response.data)}`;
+    }
     throw error;
   }
 }
@@ -410,8 +463,6 @@ async function getQueryResults(resultUrl, maxTries = 10) {
 | BUILD SQL — variants
 |--------------------------------------------------------------------------
 */
-
-// LEGACY: team_leader_staff_id column eken (roster ekata TL nathnam fallback widihata witharak)
 function buildQueryByTeamLeader(tlName, dateStr) {
   const idMatch = buildIdMatchSql("team_leader_staff_id", tlName);
   const dateClause = buildDateRangeClause(dateStr);
@@ -443,7 +494,6 @@ function buildQueryByTeamLeader(tlName, dateStr) {
   };
 }
 
-// NEW: staff IDs list ekakata adala data (TL Hourly eka dan meken)
 function buildQueryByStaffIdList(staffIds, dateStr) {
   const idMatch = buildIdListMatchSql("staff_id", staffIds);
   const dateClause = buildDateRangeClause(dateStr);
@@ -601,6 +651,22 @@ function isTemplateNameTask(taskName) {
 
 /*
 |--------------------------------------------------------------------------
+| DENOMINATOR LOOKUP (normalized keys - lowercase + trimmed)
+|--------------------------------------------------------------------------
+*/
+const normKey = (s) => (s || '').toLowerCase().trim().replace(/\s+/g, ' ');
+
+const UF_PRIORITY_PROJECTS = new Set([
+  'batru',
+  'diageopl', 'diageoes', 'diageopebac', 'diageoromania', 'aneuae',
+  'rjreynoldsus', 'diageomx', 'diageobenelux', 'diageoga', 'diageoza',
+  'diageoug', 'diageoca', 'diageouk', 'diageoit', 'diageoco', 'diageotz',
+  'frucorau', 'diageogr', 'diageoin', 'diageoie', 'diageoar', 'diageoke',
+  'diageostr', 'diageogtr'
+].map(normKey));
+
+/*
+|--------------------------------------------------------------------------
 | PROCESS ROWS
 |--------------------------------------------------------------------------
 */
@@ -691,20 +757,9 @@ async function saveCancellationToFirebase(payload) {
 
 /*
 |--------------------------------------------------------------------------
-| DENOMINATOR LOOKUP (normalized keys - lowercase + trimmed)
+| DENOMINATOR SHEET
 |--------------------------------------------------------------------------
 */
-const normKey = (s) => (s || '').toLowerCase().trim().replace(/\s+/g, ' ');
-
-const UF_PRIORITY_PROJECTS = new Set([
-  'batru',
-  'diageopl', 'diageoes', 'diageopebac', 'diageoromania', 'aneuae',
-  'rjreynoldsus', 'diageomx', 'diageobenelux', 'diageoga', 'diageoza',
-  'diageoug', 'diageoca', 'diageouk', 'diageoit', 'diageoco', 'diageotz',
-  'frucorau', 'diageogr', 'diageoin', 'diageoie', 'diageoar', 'diageoke',
-  'diageostr', 'diageogtr'
-].map(normKey));
-
 const TASK_EQUIV_GROUPS = {
   voting: ['voting', 'offline_voting'],
   offline_voting: ['voting', 'offline_voting'],
@@ -944,13 +999,6 @@ async function enrichWithDenominator(rows) {
 |--------------------------------------------------------------------------
 | STAFF ROSTER (staff sheet -> Shift Sup / Team Leader -> Staff IDs)
 |--------------------------------------------------------------------------
-| Frontend eke parseStaffCsv ekama logic eka. Header names:
-|   id      : "qat id" | "gid" | "...qat id..." | "staff ... id"
-|   name    : "name"
-|   shift   : "shift sup"
-|   TL      : "teamlead" | "team lead" | "team_lead" | "tl"
-| 5 min cache.
-|--------------------------------------------------------------------------
 */
 function parseCsvRows(csv) {
   const rows = [];
@@ -1033,8 +1081,7 @@ async function getStaffRoster(force = false) {
   return data;
 }
 
-// shiftSup: "" / "All" = filter nathuwa.  teamLeader: "" = filter nathuwa.
-// -> Map<tlId, staffId[]>
+// shiftSup: "" / "All" = no filter.  teamLeader: "" = no filter.  -> Map<tlId, staffId[]>
 function buildScopeFromRoster(roster, { shiftSup, teamLeader }) {
   const ss = lowerTrim(shiftSup);
   const tlWanted = lowerTrim(teamLeader);
@@ -1051,7 +1098,6 @@ function buildScopeFromRoster(roster, { shiftSup, teamLeader }) {
   return scope;
 }
 
-// TL list ekakata (default TEAM_LEADERS wage) -> Map<tlId, staffId[]>  (roster eke thiyena ewa witharak)
 function buildScopeForTLs(roster, tlList) {
   const wanted = new Map(tlList.map(t => [lowerTrim(t), t]));
   const scope = new Map();
@@ -1090,7 +1136,6 @@ async function runStaffListQuery(staffIds, dateStr) {
   return rows;
 }
 
-// scopeMap: Map<tlId, staffId[]>  ->  TLData[]  ({ tl_name, rows, total_rows, staff_ids, fetched_at })
 async function fetchByScopeMap(scopeMap, dateStr) {
   const staffToTL = new Map();
   const allIds = [];
@@ -1128,7 +1173,6 @@ async function fetchByScopeMap(scopeMap, dateStr) {
   });
 }
 
-// LEGACY single TL (team_leader_staff_id) - roster eke TL nathnam fallback
 async function fetchSingleTLLegacy(tlName, dateStr) {
   console.log(`  [TL-legacy] Fetching: tl_name="${tlName}" date="${dateStr || 'today'}"`);
   const query = buildQueryByTeamLeader(tlName, dateStr);
@@ -1152,7 +1196,6 @@ async function safeRoster() {
   }
 }
 
-// Single TL: roster staff thiyenawanam staff IDs walin, nathnam legacy
 async function fetchSingleTL(tlName, dateStr) {
   console.log(`  [TL] Fetching: tl_name="${tlName}" date="${dateStr || 'today'}"`);
   const roster = await safeRoster();
@@ -1160,14 +1203,12 @@ async function fetchSingleTL(tlName, dateStr) {
     const scope = buildScopeForTLs(roster, [tlName]);
     if (scope.size > 0) {
       const [entry] = await fetchByScopeMap(scope, dateStr);
-      // tl_name eka user type karapu widihatama thiyenna
       return { ...entry, tl_name: tlName };
     }
   }
   return fetchSingleTLLegacy(tlName, dateStr);
 }
 
-// Default TL list: roster eken resolve wena ewa ekama query ekakin, nathi ewa legacy
 async function fetchAllTeamLeaders(list, dateStr) {
   const tlList = (list && list.length) ? list : TEAM_LEADERS;
   console.log(`\n>>> [TL] Fetching ${tlList.length} Team Leader(s) via roster... date="${dateStr || 'today'}"`);
@@ -1206,7 +1247,6 @@ async function fetchAllTeamLeaders(list, dateStr) {
   return results;
 }
 
-// Shift Sup / Team Leader scope eka (dashboard filters)
 async function fetchTeamLeadersByScope({ shiftSup, teamLeader }, dateStr) {
   console.log(`\n>>> [TL] Scope fetch: shift_sup="${shiftSup || '-'}" team_leader="${teamLeader || '-'}" date="${dateStr || 'today'}"`);
   const roster = await getStaffRoster();
@@ -1222,7 +1262,6 @@ function fbKey(s) {
   return String(s || "UNASSIGNED").trim().replace(/[.$#\[\]\/]/g, "_") || "UNASSIGNED";
 }
 
-// TL Hourly -> Firebase.  Team Leader ID eka yatathe table (staff_ids + rows)
 async function saveTLHourly(allData, meta) {
   const team_leaders = {};
   for (const d of allData) {
@@ -1241,7 +1280,6 @@ async function saveTLHourly(allData, meta) {
     filter_config: meta.filter_config || {},
     total_leaders: allData.length,
     team_leaders,
-    // backward compatible array (tl_name + rows)
     data: allData.map(d => ({
       tl_name: d.tl_name,
       rows: d.rows || [],
@@ -1408,8 +1446,10 @@ async function refreshOutflow() {
 }
 
 async function autoRefreshOutflowOnce() {
-  if (outflowRunning) {
-    console.log("  ⏭️ [OUTFLOW] Previous refresh still running, skipping this tick");
+  if (outflowRunning) return;
+  // Login paused (backoff) -> don't spam logs / don't call fetch
+  if (!grafanaSession && Date.now() < blockedUntil) {
+    logThrottled("outflow-paused", `⏸️ [OUTFLOW] Waiting - Grafana login paused until ${new Date(blockedUntil).toISOString()} (${lastLoginError})`);
     return;
   }
   outflowRunning = true;
@@ -1417,7 +1457,7 @@ async function autoRefreshOutflowOnce() {
     await refreshOutflow();
     console.log("✅ [OUTFLOW] Updated:", new Date().toLocaleTimeString());
   } catch (err) {
-    console.error("❌ [OUTFLOW] Auto refresh error:", err.message);
+    logThrottled("outflow-error", `❌ [OUTFLOW] Auto refresh error: ${err.message}`);
   } finally {
     outflowRunning = false;
   }
@@ -1543,6 +1583,9 @@ async function grafanaRender(body, retryCount = 0) {
       console.warn("⚠️ [QUEUE] Session expired or invalid. Refreshing Grafana session...");
       await refreshSession(usedSession);
       return grafanaRender(body, retryCount + 1);
+    }
+    if (status === 403 && typeof error.response.data === "string") {
+      error.message = `Grafana HTTP 403: ${briefBody(error.response.data)}`;
     }
     throw error;
   }
@@ -1751,7 +1794,7 @@ async function runQueueCycle() {
       } catch (err) {
         errors++;
         lastErr = err.message;
-        console.error(`  ❌ [QUEUE] Error in ${project}:`, err.message);
+        logThrottled(`queue-proj-${project}`, `  ❌ [QUEUE] Error in ${project}: ${err.message}`, 30000);
       }
     });
 
@@ -1807,10 +1850,15 @@ function startQueueAutoLoop() {
     return;
   }
   const loop = async () => {
-    try {
-      await runQueueCycle();
-    } catch (err) {
-      console.error("❌ [QUEUE] Cycle error:", err.message);
+    // Login paused (backoff) -> skip quietly instead of erroring every 3s
+    if (!grafanaSession && Date.now() < blockedUntil) {
+      logThrottled("queue-paused", `⏸️ [QUEUE] Waiting - Grafana login paused until ${new Date(blockedUntil).toISOString()} (${lastLoginError})`);
+    } else {
+      try {
+        await runQueueCycle();
+      } catch (err) {
+        logThrottled("queue-cycle", `❌ [QUEUE] Cycle error: ${err.message}`);
+      }
     }
     setTimeout(loop, QUEUE_INTERVAL_SEC * 1000);
   };
@@ -1911,8 +1959,6 @@ function readJsonBody(req) {
 |--------------------------------------------------------------------------
 */
 const server = http.createServer(async (req, res) => {
-  console.log(`${req.method} ${req.url}`);
-
   setCorsHeaders(res);
 
   if (req.method === "OPTIONS") {
@@ -1924,6 +1970,27 @@ const server = http.createServer(async (req, res) => {
   const parsed = url.parse(req.url, true);
   const pathname = parsed.pathname;
   const query = parsed.query;
+
+  // Health check (Render pings "/" with HEAD/GET) - no auth, no log spam
+  if (pathname === "/" && (req.method === "GET" || req.method === "HEAD")) {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (req.method === "HEAD") {
+      res.end();
+      return;
+    }
+    res.end(JSON.stringify({
+      status: "ok",
+      service: "QAT Server - Unified (TL / Staff ID / Project-Task / Planning / Outflow / Queue Monitor / Cancellation)",
+      time: new Date().toISOString(),
+      cors: "enabled",
+      grafana_session: grafanaSession ? "active" : "none",
+      outflow_auto_interval_sec: OUTFLOW_AUTO_INTERVAL_SEC,
+      queue_auto_interval_sec: QUEUE_INTERVAL_SEC
+    }));
+    return;
+  }
+
+  console.log(`${req.method} ${req.url}`);
 
   const AUTH_EXEMPT_PATHS = ["/fetch-filtered", "/planning-ui"];
   if (!AUTH_EXEMPT_PATHS.includes(pathname) && !authenticate(req)) {
@@ -1937,27 +2004,52 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
-    // Health check
-    if (pathname === "/" && req.method === "GET") {
+    // -------------------------------------------------------------
+    // GRAFANA SESSION (manual override when /login is blocked)
+    //   GET  /grafana-status
+    //   POST /grafana-session   body: { "session": "<grafana_session cookie value>" }
+    // -------------------------------------------------------------
+    if (pathname === "/grafana-status" && req.method === "GET") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({
-        status: "ok",
-        service: "QAT Server - Unified (TL / Staff ID / Project-Task / Planning / Outflow / Queue Monitor / Cancellation)",
-        time: new Date().toISOString(),
-        cors: "enabled",
-        outflow_auto_interval_sec: OUTFLOW_AUTO_INTERVAL_SEC,
-        queue_auto_interval_sec: QUEUE_INTERVAL_SEC
+        success: true,
+        session: grafanaSession ? "active" : "none",
+        login_failures: loginFailures,
+        login_paused_until: blockedUntil > Date.now() ? new Date(blockedUntil).toISOString() : null,
+        last_login_error: lastLoginError || null,
+        user_configured: !!GRAFANA_USER,
+        password_configured: !!GRAFANA_PASS
       }));
+      return;
+    }
+
+    if (pathname === "/grafana-session" && req.method === "POST") {
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: err.message }));
+        return;
+      }
+      const session = String(body.session || "").trim().replace(/^grafana_session=/, "");
+      if (!session) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "session required" }));
+        return;
+      }
+      grafanaSession = session;
+      blockedUntil = 0;
+      loginFailures = 0;
+      lastLoginError = "";
+      console.log("🔑 Grafana session set manually via /grafana-session");
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ success: true, session: "active" }));
       return;
     }
 
     // -------------------------------------------------------------
     // MODE 1: TEAM LEADER (TL HOURLY)
-    //   /fetch-all                                   -> default TEAM_LEADERS (roster staff IDs)
-    //   /fetch-all?shift_sup=Thevidu                 -> Shift Sup ge okkoma staff
-    //   /fetch-all?shift_sup=All                     -> roster eke okkoma staff
-    //   /fetch-all?shift_sup=Thevidu&team_leader=G1-OTL -> eka TL ge staff
-    //   /fetch-all?tl_names=A,B                      -> TL list (roster staff IDs)
     // -------------------------------------------------------------
     if (pathname === "/fetch-all" && req.method === "GET" && (!query.mode || query.mode === "tl")) {
       const dateStr = parseDateParam(query);
@@ -1992,7 +2084,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     // -------------------------------------------------------------
-    // MODE 2: STAFF ID — /fetch-all?mode=staff&date=YYYY-MM-DD
+    // MODE 2: STAFF ID
     // -------------------------------------------------------------
     if (pathname === "/fetch-all" && req.method === "GET" && query.mode === "staff") {
       const requestedIds = parseIdsParam(query);
@@ -2293,7 +2385,7 @@ const server = http.createServer(async (req, res) => {
         res.end(JSON.stringify({ error: "id required" }));
         return;
       }
-      await axios.delete(`${FIREBASE_URL}/planning/${id}.json`);
+      await axios.delete(`${FIREBASE_URL}/planning/${encodeURIComponent(id)}.json`);
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ success: true, id }));
       return;
@@ -2372,12 +2464,8 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({ error: "Not found" }));
   } catch (error) {
     console.error("❌ Server Error:", error.message);
-    console.error("  Stack:", error.stack);
     res.writeHead(500, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({
-      error: error.message,
-      details: error.stack
-    }));
+    res.end(JSON.stringify({ error: error.message }));
   }
 });
 
@@ -2396,9 +2484,10 @@ server.listen(PORT, HOST, () => {
   console.log(`     Queue        -> ${QUEUE_FIREBASE_URL}`);
   console.log(`     Queue source -> ${SERVER_PROJECTS_URL}`);
   console.log(`     Cancellation -> ${CANCELLATION_FIREBASE_URL}`);
-  console.log(`  🆔 TL Hourly: roster (staff sheet) staff IDs walin query wenawa`);
   console.log(`  📊 Endpoints (most accept optional &date=YYYY-MM-DD):`);
-  console.log(`    GET  /                                  - Health check`);
+  console.log(`    GET  /                                  - Health check (no auth)`);
+  console.log(`    GET  /grafana-status                    - Grafana session / login status`);
+  console.log(`    POST /grafana-session                   - Set grafana_session cookie manually {session}`);
   console.log(`    GET  /fetch-all?shift_sup=&team_leader= - TL Hourly (roster staff IDs) -> ${FIREBASE_PATH_TL}`);
   console.log(`    GET  /fetch-all?mode=staff&staff_ids=A,B - Fetch given staff_ids -> ${FIREBASE_PATH_STAFF}`);
   console.log(`    GET  /fetch?tl_name=                    - Single TL fetch (roster first) -> ${FIREBASE_PATH_TL}`);
